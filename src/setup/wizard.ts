@@ -27,6 +27,8 @@ import {
   printSuccess,
   printInfo,
   printError,
+  NonInteractiveEnvironmentError,
+  closeTtyInputStream,
 } from './prompts.js';
 import {
   listBundledSkills,
@@ -395,6 +397,18 @@ export async function runSetupWizard(
       configPath,
     };
   } catch (error) {
+    // Check for non-interactive environment (e.g., spawned by AI agents)
+    if (error instanceof NonInteractiveEnvironmentError) {
+      console.log();
+      printError('Cannot run interactive setup in this environment.');
+      console.log();
+      console.log(error.message);
+      return {
+        success: false,
+        error: 'Non-interactive environment',
+      };
+    }
+
     // Check for user cancellation (Ctrl+C)
     if (error instanceof Error && error.message.includes('readline was closed')) {
       console.log();
@@ -409,6 +423,9 @@ export async function runSetupWizard(
       success: false,
       error: error instanceof Error ? error.message : String(error),
     };
+  } finally {
+    // Always close the TTY input stream when done
+    closeTtyInputStream();
   }
 }
 

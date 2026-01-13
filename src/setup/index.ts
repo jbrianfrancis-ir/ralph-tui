@@ -29,4 +29,6 @@ export {
   printSuccess,
   printError,
   printInfo,
+  NonInteractiveEnvironmentError,
+  closeTtyInputStream,
 } from './prompts.js';

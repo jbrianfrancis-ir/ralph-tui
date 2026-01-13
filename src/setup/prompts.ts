@@ -2,8 +2,10 @@
  * ABOUTME: Terminal prompts for interactive setup wizard.
  * Uses Node.js readline for cross-platform terminal input.
  * Provides styled prompts for text, select, boolean, and path inputs.
+ * Uses /dev/tty for input to work in SSH, tmux, and piped environments.
  */
 
+import * as fs from 'node:fs';
 import * as readline from 'node:readline';
 import type { AnySetupQuestion } from './types.js';
 
@@ -22,6 +24,87 @@ const colors = {
 } as const;
 
 /**
+ * Cached TTY file descriptor. We open /dev/tty once and reuse it.
+ * This is necessary because /dev/tty is the controlling terminal,
+ * which works even when stdin is redirected (pipes, files, etc.)
+ */
+let ttyFd: number | null = null;
+let ttyInputStream: fs.ReadStream | null = null;
+
+/**
+ * Get or create the TTY input stream.
+ * Uses /dev/tty which represents the controlling terminal.
+ * This works in SSH sessions, tmux, and even when stdin is piped.
+ * Throws NonInteractiveEnvironmentError if no terminal is available.
+ */
+function getTtyInputStream(): fs.ReadStream {
+  if (ttyInputStream && !ttyInputStream.destroyed) {
+    return ttyInputStream;
+  }
+
+  // First, try to open /dev/tty synchronously to check if we have a terminal
+  // This catches the error immediately rather than asynchronously
+  if (ttyFd === null) {
+    try {
+      ttyFd = fs.openSync('/dev/tty', 'r');
+    } catch (err) {
+      const error = err as NodeJS.ErrnoException;
+      // ENOENT: /dev/tty doesn't exist (Windows without proper terminal)
+      // ENXIO: No such device (no controlling terminal)
+      // EPERM: Permission denied (sandboxed environment)
+      // EACCES: Access denied
+      if (['ENOENT', 'ENXIO', 'EPERM', 'EACCES'].includes(error.code ?? '')) {
+        throw new NonInteractiveEnvironmentError();
+      }
+      throw err;
+    }
+  }
+
+  // Create a read stream from the file descriptor
+  ttyInputStream = fs.createReadStream('', {
+    fd: ttyFd,
+    encoding: 'utf8',
+    autoClose: false, // Don't close the fd when stream ends
+  });
+
+  return ttyInputStream;
+}
+
+/**
+ * Close the TTY input stream when done with all prompts.
+ * Should be called after the setup wizard completes.
+ */
+export function closeTtyInputStream(): void {
+  if (ttyInputStream && !ttyInputStream.destroyed) {
+    ttyInputStream.destroy();
+    ttyInputStream = null;
+  }
+  if (ttyFd !== null) {
+    try {
+      fs.closeSync(ttyFd);
+    } catch {
+      // Ignore errors when closing
+    }
+    ttyFd = null;
+  }
+}
+
+/**
+ * Error thrown when stdin is not available for interactive input
+ */
+export class NonInteractiveEnvironmentError extends Error {
+  constructor() {
+    super(
+      'Interactive input is not available in this environment.\n' +
+        'Please run the setup wizard directly in a terminal:\n\n' +
+        '    npx ralph-tui\n\n' +
+        'Or create a configuration file manually at .ralph-tui/config.toml'
+    );
+    this.name = 'NonInteractiveEnvironmentError';
+  }
+}
+
+/**
  * Format a prompt message with styling
  */
 function formatPrompt(prompt: string, required: boolean): string {
@@ -38,13 +121,66 @@ function formatHelp(help?: string): string {
 }
 
 /**
- * Create a readline interface for prompting
+ * Create a readline interface for prompting.
+ * Uses /dev/tty for input which works in SSH, tmux, and piped scenarios.
+ * Throws NonInteractiveEnvironmentError if no terminal is available.
  */
 function createReadline(): readline.Interface {
-  return readline.createInterface({
-    input: process.stdin,
+  // Get the TTY input stream - throws if no terminal available
+  const ttyInput = getTtyInputStream();
+
+  const rl = readline.createInterface({
+    input: ttyInput,
     output: process.stdout,
-    terminal: true,
+    terminal: true, // /dev/tty is always a terminal
+  });
+
+  // Handle errors on the readline interface
+  rl.on('error', (err: NodeJS.ErrnoException) => {
+    if (err.code === 'EPERM' || err.code === 'ENXIO') {
+      throw new NonInteractiveEnvironmentError();
+    }
+    throw err;
+  });
+
+  // Handle errors on the TTY input stream
+  ttyInput.on('error', (err: NodeJS.ErrnoException) => {
+    if (err.code === 'EPERM' || err.code === 'ENXIO') {
+      throw new NonInteractiveEnvironmentError();
+    }
+  });
+
+  return rl;
+}
+
+/**
+ * Wrapper to execute readline question with error handling
+ */
+function askQuestion(
+  rl: readline.Interface,
+  prompt: string
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    // Set up error handler before asking
+    const handleError = (err: NodeJS.ErrnoException) => {
+      rl.close();
+      if (err.code === 'EPERM' || err.code === 'ENXIO') {
+        reject(new NonInteractiveEnvironmentError());
+      } else {
+        reject(err);
+      }
+    };
+
+    rl.once('error', handleError);
+
+    try {
+      rl.question(prompt, (answer) => {
+        rl.removeListener('error', handleError);
+        resolve(answer);
+      });
+    } catch (err) {
+      handleError(err as NodeJS.ErrnoException);
+    }
   });
 }
 
@@ -63,36 +199,34 @@ export async function promptText(
   const rl = createReadline();
   const defaultStr = options.default ? ` ${colors.dim}(${options.default})${colors.reset}` : '';
 
-  return new Promise((resolve) => {
-    if (options.help) {
-      console.log(formatHelp(options.help));
+  if (options.help) {
+    console.log(formatHelp(options.help));
+  }
+
+  const answer = await askQuestion(
+    rl,
+    formatPrompt(prompt, options.required ?? false) + defaultStr + ' '
+  );
+  rl.close();
+
+  const value = answer.trim() || options.default || '';
+
+  // Validate pattern if provided
+  if (options.pattern && value) {
+    const regex = new RegExp(options.pattern);
+    if (!regex.test(value)) {
+      console.log(`${colors.yellow}Invalid format. Please try again.${colors.reset}`);
+      return promptText(prompt, options);
     }
+  }
 
-    rl.question(formatPrompt(prompt, options.required ?? false) + defaultStr + ' ', (answer) => {
-      rl.close();
+  // Check required
+  if (options.required && !value) {
+    console.log(`${colors.yellow}This field is required.${colors.reset}`);
+    return promptText(prompt, options);
+  }
 
-      const value = answer.trim() || options.default || '';
-
-      // Validate pattern if provided
-      if (options.pattern && value) {
-        const regex = new RegExp(options.pattern);
-        if (!regex.test(value)) {
-          console.log(`${colors.yellow}Invalid format. Please try again.${colors.reset}`);
-          resolve(promptText(prompt, options));
-          return;
-        }
-      }
-
-      // Check required
-      if (options.required && !value) {
-        console.log(`${colors.yellow}This field is required.${colors.reset}`);
-        resolve(promptText(prompt, options));
-        return;
-      }
-
-      resolve(value);
-    });
-  });
+  return value;
 }
 
 /**
@@ -110,36 +244,33 @@ export async function promptBoolean(
     ? ` ${colors.dim}(${options.default ? 'Y/n' : 'y/N'})${colors.reset}`
     : ` ${colors.dim}(y/n)${colors.reset}`;
 
-  return new Promise((resolve) => {
-    if (options.help) {
-      console.log(formatHelp(options.help));
-    }
+  if (options.help) {
+    console.log(formatHelp(options.help));
+  }
 
-    rl.question(formatPrompt(prompt, false) + defaultStr + ' ', (answer) => {
-      rl.close();
+  const answer = await askQuestion(
+    rl,
+    formatPrompt(prompt, false) + defaultStr + ' '
+  );
+  rl.close();
 
-      const value = answer.trim().toLowerCase();
+  const value = answer.trim().toLowerCase();
 
-      if (!value && options.default !== undefined) {
-        resolve(options.default);
-        return;
-      }
+  if (!value && options.default !== undefined) {
+    return options.default;
+  }
 
-      if (value === 'y' || value === 'yes') {
-        resolve(true);
-        return;
-      }
+  if (value === 'y' || value === 'yes') {
+    return true;
+  }
 
-      if (value === 'n' || value === 'no') {
-        resolve(false);
-        return;
-      }
+  if (value === 'n' || value === 'no') {
+    return false;
+  }
 
-      // Invalid input, try again
-      console.log(`${colors.yellow}Please enter 'y' or 'n'.${colors.reset}`);
-      resolve(promptBoolean(prompt, options));
-    });
-  });
+  // Invalid input, try again
+  console.log(`${colors.yellow}Please enter 'y' or 'n'.${colors.reset}`);
+  return promptBoolean(prompt, options);
 }
 
 /**
@@ -155,56 +286,54 @@ export async function promptSelect<T extends string = string>(
 ): Promise<T> {
   const rl = createReadline();
 
-  return new Promise((resolve) => {
-    if (options.help) {
-      console.log(formatHelp(options.help));
-    }
+  if (options.help) {
+    console.log(formatHelp(options.help));
+  }
 
-    console.log(formatPrompt(prompt, true));
-    console.log();
+  console.log(formatPrompt(prompt, true));
+  console.log();
 
-    // Show numbered choices
-    choices.forEach((choice, index) => {
-      const isDefault = choice.value === options.default;
-      const prefix = isDefault ? `${colors.green}>` : ' ';
-      const num = `${colors.cyan}${index + 1}${colors.reset}`;
-      const label = isDefault
-        ? `${colors.bold}${choice.label}${colors.reset}`
-        : choice.label;
-      const desc = choice.description
-        ? ` ${colors.dim}${choice.description}${colors.reset}`
-        : '';
-
-      console.log(`  ${prefix} ${num}) ${label}${desc}`);
-    });
-
-    console.log();
-    const defaultHint = options.default
-      ? ` ${colors.dim}(default: ${choices.find(c => c.value === options.default)?.label})${colors.reset}`
+  // Show numbered choices
+  choices.forEach((choice, index) => {
+    const isDefault = choice.value === options.default;
+    const prefix = isDefault ? `${colors.green}>` : ' ';
+    const num = `${colors.cyan}${index + 1}${colors.reset}`;
+    const label = isDefault
+      ? `${colors.bold}${choice.label}${colors.reset}`
+      : choice.label;
+    const desc = choice.description
+      ? ` ${colors.dim}${choice.description}${colors.reset}`
       : '';
 
-    rl.question(`  Enter number (1-${choices.length})${defaultHint}: `, (answer) => {
-      rl.close();
-
-      const value = answer.trim();
-
-      // Use default if no input
-      if (!value && options.default) {
-        resolve(options.default);
-        return;
-      }
-
-      // Parse number
-      const num = parseInt(value, 10);
-      if (isNaN(num) || num < 1 || num > choices.length) {
-        console.log(`${colors.yellow}Please enter a number between 1 and ${choices.length}.${colors.reset}`);
-        resolve(promptSelect(prompt, choices, options));
-        return;
-      }
-
-      resolve(choices[num - 1]!.value);
-    });
+    console.log(`  ${prefix} ${num}) ${label}${desc}`);
   });
+
+  console.log();
+  const defaultHint = options.default
+    ? ` ${colors.dim}(default: ${choices.find(c => c.value === options.default)?.label})${colors.reset}`
+    : '';
+
+  const answer = await askQuestion(
+    rl,
+    `  Enter number (1-${choices.length})${defaultHint}: `
+  );
+  rl.close();
+
+  const value = answer.trim();
+
+  // Use default if no input
+  if (!value && options.default) {
+    return options.default;
+  }
+
+  // Parse number
+  const num = parseInt(value, 10);
+  if (isNaN(num) || num < 1 || num > choices.length) {
+    console.log(`${colors.yellow}Please enter a number between 1 and ${choices.length}.${colors.reset}`);
+    return promptSelect(prompt, choices, options);
+  }
+
+  return choices[num - 1]!.value;
 }
 
 /**
@@ -243,46 +372,42 @@ export async function promptNumber(
     ? ` ${colors.dim}(${options.default})${colors.reset}`
     : '';
 
-  return new Promise((resolve) => {
-    if (options.help) {
-      console.log(formatHelp(options.help));
-    }
+  if (options.help) {
+    console.log(formatHelp(options.help));
+  }
 
-    rl.question(formatPrompt(prompt, options.required ?? false) + defaultStr + ' ', (answer) => {
-      rl.close();
+  const answer = await askQuestion(
+    rl,
+    formatPrompt(prompt, options.required ?? false) + defaultStr + ' '
+  );
+  rl.close();
 
-      const value = answer.trim();
+  const value = answer.trim();
 
-      // Use default if no input
-      if (!value && options.default !== undefined) {
-        resolve(options.default);
-        return;
-      }
+  // Use default if no input
+  if (!value && options.default !== undefined) {
+    return options.default;
+  }
 
-      // Parse number
-      const num = parseInt(value, 10);
-      if (isNaN(num)) {
-        console.log(`${colors.yellow}Please enter a valid number.${colors.reset}`);
-        resolve(promptNumber(prompt, options));
-        return;
-      }
+  // Parse number
+  const num = parseInt(value, 10);
+  if (isNaN(num)) {
+    console.log(`${colors.yellow}Please enter a valid number.${colors.reset}`);
+    return promptNumber(prompt, options);
+  }
 
-      // Validate range
-      if (options.min !== undefined && num < options.min) {
-        console.log(`${colors.yellow}Value must be at least ${options.min}.${colors.reset}`);
-        resolve(promptNumber(prompt, options));
-        return;
-      }
+  // Validate range
+  if (options.min !== undefined && num < options.min) {
+    console.log(`${colors.yellow}Value must be at least ${options.min}.${colors.reset}`);
+    return promptNumber(prompt, options);
+  }
 
-      if (options.max !== undefined && num > options.max) {
-        console.log(`${colors.yellow}Value must be at most ${options.max}.${colors.reset}`);
-        resolve(promptNumber(prompt, options));
-        return;
-      }
+  if (options.max !== undefined && num > options.max) {
+    console.log(`${colors.yellow}Value must be at most ${options.max}.${colors.reset}`);
+    return promptNumber(prompt, options);
+  }
 
-      resolve(num);
-    });
-  });
+  return num;
 }
 
 /**
